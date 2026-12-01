@@ -2196,3 +2196,74 @@ func TestSerializeMessages_StripsSystemParts(t *testing.T) {
 		t.Fatal("system_parts should not appear in serialized output")
 	}
 }
+
+// Gemini streams the thought_signature inside extra_content.google on the tool
+// call delta. Dropping it makes the next request fail with HTTP 400
+// "Function call is missing a thought_signature in functionCall parts".
+func TestProviderChatStream_PreservesGeminiThoughtSignature(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(
+			"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"save_note\",\"arguments\":\"{\\\"text\\\":\"},\"extra_content\":{\"google\":{\"thought_signature\":\"SIG_STREAM\"}}}]}}]}\n\n",
+		))
+		_, _ = w.Write([]byte(
+			"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"\\\"hola\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+		))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+
+	p := NewProvider("key", server.URL, "")
+	out, err := p.ChatStream(
+		t.Context(),
+		[]Message{{Role: "user", Content: "guarda hola"}},
+		nil,
+		"gemini-3.8-flash",
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("ChatStream() error = %v", err)
+	}
+	if len(out.ToolCalls) != 1 {
+		t.Fatalf("len(ToolCalls) = %d, want 1", len(out.ToolCalls))
+	}
+	if got := out.ToolCalls[0].ThoughtSignature; got != "SIG_STREAM" {
+		t.Fatalf("ThoughtSignature = %q, want %q", got, "SIG_STREAM")
+	}
+	if got := out.ToolCalls[0].Arguments["text"]; got != "hola" {
+		t.Fatalf("Arguments[text] = %v, want %q", got, "hola")
+	}
+}
+
+// A signature arriving inside function.thought_signature (some proxies) must
+// also be kept.
+func TestProviderChatStream_PreservesThoughtSignatureFromFunction(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(
+			"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_2\",\"function\":{\"name\":\"save_note\",\"arguments\":\"{}\",\"thought_signature\":\"SIG_FN\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+		))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+
+	p := NewProvider("key", server.URL, "")
+	out, err := p.ChatStream(
+		t.Context(),
+		[]Message{{Role: "user", Content: "x"}},
+		nil,
+		"gemini-3.8-flash",
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("ChatStream() error = %v", err)
+	}
+	if len(out.ToolCalls) != 1 {
+		t.Fatalf("len(ToolCalls) = %d, want 1", len(out.ToolCalls))
+	}
+	if got := out.ToolCalls[0].ThoughtSignature; got != "SIG_FN" {
+		t.Fatalf("ThoughtSignature = %q, want %q", got, "SIG_FN")
+	}
+}

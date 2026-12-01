@@ -78,14 +78,29 @@ type openaiMessage struct {
 }
 
 type openaiToolCall struct {
-	ID       string              `json:"id"`
-	Type     string              `json:"type,omitempty"`
-	Function *openaiFunctionCall `json:"function,omitempty"`
+	ID           string                  `json:"id"`
+	Type         string                  `json:"type,omitempty"`
+	Function     *openaiFunctionCall     `json:"function,omitempty"`
+	ExtraContent *openaiToolCallExtraCtx `json:"extra_content,omitempty"`
 }
 
 type openaiFunctionCall struct {
 	Name             string `json:"name"`
 	Arguments        string `json:"arguments"`
+	ThoughtSignature string `json:"thought_signature,omitempty"`
+}
+
+// openaiToolCallExtraCtx mirrors the non-standard `extra_content` object that
+// Gemini's OpenAI-compatible endpoint accepts on tool calls. Gemini rejects a
+// replayed assistant tool_call ("Function call is missing a thought_signature")
+// unless the signature travels back inside `extra_content.google`, NOT inside
+// `function.thought_signature`. Verified against generativelanguage.googleapis.com
+// /v1beta/openai (2026-12): function.thought_signature alone -> HTTP 400.
+type openaiToolCallExtraCtx struct {
+	Google *openaiGoogleExtra `json:"google,omitempty"`
+}
+
+type openaiGoogleExtra struct {
 	ThoughtSignature string `json:"thought_signature,omitempty"`
 }
 
@@ -168,24 +183,23 @@ func serializeToolCalls(toolCalls []ToolCall) []openaiToolCall {
 			Type: tc.Type,
 		}
 
+		// The thought signature can arrive in any of the three places depending
+		// on which provider produced the response; resolve it once.
+		thoughtSignature := tc.ThoughtSignature
+		if tc.Function != nil && tc.Function.ThoughtSignature != "" {
+			thoughtSignature = tc.Function.ThoughtSignature
+		}
+		if thoughtSignature == "" && tc.ExtraContent != nil && tc.ExtraContent.Google != nil {
+			thoughtSignature = tc.ExtraContent.Google.ThoughtSignature
+		}
+
 		if tc.Function != nil {
-			thoughtSignature := tc.Function.ThoughtSignature
-			if thoughtSignature == "" {
-				thoughtSignature = tc.ThoughtSignature
-			}
-			if thoughtSignature == "" && tc.ExtraContent != nil && tc.ExtraContent.Google != nil {
-				thoughtSignature = tc.ExtraContent.Google.ThoughtSignature
-			}
 			wireCall.Function = &openaiFunctionCall{
 				Name:             tc.Function.Name,
 				Arguments:        tc.Function.Arguments,
 				ThoughtSignature: thoughtSignature,
 			}
 		} else if tc.Name != "" || len(tc.Arguments) > 0 || tc.ThoughtSignature != "" {
-			thoughtSignature := tc.ThoughtSignature
-			if thoughtSignature == "" && tc.ExtraContent != nil && tc.ExtraContent.Google != nil {
-				thoughtSignature = tc.ExtraContent.Google.ThoughtSignature
-			}
 			argsJSON := "{}"
 			if len(tc.Arguments) > 0 {
 				if encoded, err := json.Marshal(tc.Arguments); err == nil {
@@ -196,6 +210,17 @@ func serializeToolCalls(toolCalls []ToolCall) []openaiToolCall {
 				Name:             tc.Name,
 				Arguments:        argsJSON,
 				ThoughtSignature: thoughtSignature,
+			}
+		}
+
+		// Gemini's OpenAI-compatible endpoint only accepts the signature inside
+		// extra_content.google. Sending it only in function.thought_signature
+		// makes the next request fail with HTTP 400 "Function call is missing a
+		// thought_signature". Harmless for other providers: the field is omitted
+		// when there is no signature.
+		if thoughtSignature != "" {
+			wireCall.ExtraContent = &openaiToolCallExtraCtx{
+				Google: &openaiGoogleExtra{ThoughtSignature: thoughtSignature},
 			}
 		}
 

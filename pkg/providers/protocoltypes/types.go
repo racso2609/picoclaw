@@ -9,7 +9,14 @@ type ToolCall struct {
 	Name             string         `json:"-"`
 	Arguments        map[string]any `json:"-"`
 	ThoughtSignature string         `json:"-"` // Internal use only
-	ExtraContent     *ExtraContent  `json:"extra_content,omitempty"`
+	// ExtraContent is Gemini/Google-specific and only meaningful on the
+	// OpenAI-compatible wire format, where it is emitted by
+	// common.serializeToolCalls. It is tagged json:"-" so that providers which
+	// marshal ToolCall directly (and the session store) never leak it.
+	// Gemini rejects a replayed tool call with HTTP 400 "Function call is
+	// missing a thought_signature" unless the signature comes back inside
+	// extra_content.google.
+	ExtraContent *ExtraContent `json:"-"`
 }
 
 type ExtraContent struct {
