@@ -2,7 +2,10 @@ package toolshared
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/sipeed/picoclaw/pkg/providers"
 )
@@ -11,6 +14,39 @@ const (
 	HandledToolLLMNote   = "The requested output has already been delivered to the user in the current chat. Do not call send_file or any other delivery tool again. If you reply, provide only a brief confirmation."
 	ArtifactPathsLLMNote = "Use `send_file` with one of these paths to send it to the user, or use file/exec tools to save it inside the workspace if requested."
 )
+
+// DefaultForLLMBytesLimit is the fallback cap on tool output bytes sent to the LLM.
+const DefaultForLLMBytesLimit = 64 * 1024
+
+var forLLMBytesLimit atomic.Int64
+
+// SetForLLMBytesLimit sets the cap (bytes) applied by ContentForLLM. n <= 0 disables it.
+func SetForLLMBytesLimit(n int) {
+	if n <= 0 {
+		forLLMBytesLimit.Store(0)
+	} else {
+		forLLMBytesLimit.Store(int64(n))
+	}
+}
+
+// ForLLMBytesLimit returns the currently configured cap (0 = disabled).
+func ForLLMBytesLimit() int {
+	return int(forLLMBytesLimit.Load())
+}
+
+// truncateForLLM caps s to maxBytes (byte count), backing off to a UTF-8 rune
+// boundary and appending a guidance marker. maxBytes <= 0 => no-op.
+func truncateForLLM(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	marker := fmt.Sprintf("\n\n[tool output truncated: showing first %d of %d bytes. Narrow the command (grep/head/sed), read a smaller range, or save output to a file.]", cut, len(s))
+	return s[:cut] + marker
+}
 
 // ToolResult represents the structured return value from tool execution.
 // It provides clear semantics for different types of results and supports
@@ -87,10 +123,10 @@ func (tr *ToolResult) ContentForLLM() string {
 			content += "\n" + artifactNote
 		}
 	}
-	if content != "" {
-		return content
+	if content == "" {
+		return ""
 	}
-	return ""
+	return truncateForLLM(content, int(forLLMBytesLimit.Load()))
 }
 
 // NewToolResult creates a basic ToolResult with content for the LLM.
