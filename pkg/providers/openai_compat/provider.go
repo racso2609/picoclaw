@@ -629,6 +629,10 @@ func parseStreamResponse(
 		id       string
 		name     string
 		argsJSON strings.Builder
+		// thoughtSignature is Gemini's opaque reasoning token. It must be
+		// replayed verbatim on the next request or Gemini answers 400
+		// "Function call is missing a thought_signature".
+		thoughtSignature string
 	}
 	activeTools := map[int]*toolAccum{}
 
@@ -653,7 +657,15 @@ func parseStreamResponse(
 						Function *struct {
 							Name      string `json:"name"`
 							Arguments string `json:"arguments"`
+							// Some proxies put the signature here instead of
+							// extra_content; accept both.
+							ThoughtSignature string `json:"thought_signature"`
 						} `json:"function"`
+						ExtraContent *struct {
+							Google *struct {
+								ThoughtSignature string `json:"thought_signature"`
+							} `json:"google"`
+						} `json:"extra_content"`
 					} `json:"tool_calls"`
 				} `json:"delta"`
 				FinishReason *string `json:"finish_reason"`
@@ -716,6 +728,13 @@ func parseStreamResponse(
 				if tc.Function.Arguments != "" {
 					acc.argsJSON.WriteString(tc.Function.Arguments)
 				}
+				if tc.Function.ThoughtSignature != "" {
+					acc.thoughtSignature = tc.Function.ThoughtSignature
+				}
+			}
+			if tc.ExtraContent != nil && tc.ExtraContent.Google != nil &&
+				tc.ExtraContent.Google.ThoughtSignature != "" {
+				acc.thoughtSignature = tc.ExtraContent.Google.ThoughtSignature
 			}
 		}
 
@@ -791,9 +810,10 @@ func parseStreamResponse(
 			}
 		}
 		toolCalls = append(toolCalls, ToolCall{
-			ID:        acc.id,
-			Name:      acc.name,
-			Arguments: args,
+			ID:               acc.id,
+			Name:             acc.name,
+			Arguments:        args,
+			ThoughtSignature: acc.thoughtSignature,
 		})
 	}
 

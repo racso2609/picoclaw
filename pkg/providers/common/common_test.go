@@ -191,8 +191,14 @@ func TestSerializeMessages_StripsInternalToolCallExtraContent(t *testing.T) {
 		t.Fatalf("json.Marshal() error = %v", err)
 	}
 	payload := string(data)
-	if strings.Contains(payload, "extra_content") {
-		t.Fatalf("serialized payload should not include internal extra_content: %s", payload)
+	// The internal tool_feedback_explanation must never reach the wire.
+	if strings.Contains(payload, "tool_feedback_explanation") {
+		t.Fatalf("serialized payload should not include internal tool_feedback_explanation: %s", payload)
+	}
+	// The thought signature MUST be replayed inside extra_content.google:
+	// Gemini's OpenAI-compatible endpoint answers HTTP 400 without it.
+	if !strings.Contains(payload, `"extra_content":{"google":{"thought_signature":"sig-1"}}`) {
+		t.Fatalf("serialized payload should replay the signature in extra_content.google: %s", payload)
 	}
 	if !strings.Contains(payload, "thought_signature") {
 		t.Fatalf("serialized payload should preserve function thought_signature: %s", payload)
@@ -252,8 +258,10 @@ func TestSerializeMessages_PreservesGoogleExtraThoughtSignature(t *testing.T) {
 		t.Fatalf("json.Marshal() error = %v", err)
 	}
 	payload := string(data)
-	if strings.Contains(payload, "extra_content") {
-		t.Fatalf("serialized payload should not include extra_content: %s", payload)
+	// Gemini only accepts the signature inside extra_content.google; sending it
+	// solely in function.thought_signature fails with HTTP 400.
+	if !strings.Contains(payload, `"extra_content":{"google":{"thought_signature":"sig-1"}}`) {
+		t.Fatalf("serialized payload should replay the google signature in extra_content: %s", payload)
 	}
 	if !strings.Contains(payload, `"thought_signature":"sig-1"`) {
 		t.Fatalf("serialized payload should preserve google thought signature: %s", payload)
@@ -798,5 +806,145 @@ func TestParseResponse_WithFunctionThoughtSignature(t *testing.T) {
 			out.ToolCalls[0].ExtraContent.Google.ThoughtSignature,
 			"sig456",
 		)
+	}
+}
+
+// --- Gemini thought_signature replay tests ---
+//
+// Gemini's OpenAI-compatible endpoint returns an opaque thought_signature on
+// every tool call and rejects the next request with HTTP 400
+// "Function call is missing a thought_signature in functionCall parts" unless
+// the signature is replayed inside extra_content.google. Verified live against
+// generativelanguage.googleapis.com/v1beta/openai (2026-12): putting it only in
+// function.thought_signature still fails.
+
+func TestSerializeMessages_ToolCallThoughtSignatureGoesInExtraContent(t *testing.T) {
+	messages := []Message{{
+		Role: "assistant",
+		ToolCalls: []ToolCall{{
+			ID:   "call_1",
+			Type: "function",
+			Function: &FunctionCall{
+				Name:             "save_note",
+				Arguments:        `{"text":"hola"}`,
+				ThoughtSignature: "SIG123",
+			},
+		}},
+	}}
+
+	serialized := SerializeMessages(messages)
+	if len(serialized) != 1 {
+		t.Fatalf("len(serialized) = %d, want 1", len(serialized))
+	}
+
+	raw, err := json.Marshal(serialized[0])
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	var got struct {
+		ToolCalls []struct {
+			Function struct {
+				Name             string `json:"name"`
+				Arguments        string `json:"arguments"`
+				ThoughtSignature string `json:"thought_signature"`
+			} `json:"function"`
+			ExtraContent *struct {
+				Google *struct {
+					ThoughtSignature string `json:"thought_signature"`
+				} `json:"google"`
+			} `json:"extra_content"`
+		} `json:"tool_calls"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(got.ToolCalls) != 1 {
+		t.Fatalf("len(tool_calls) = %d, want 1", len(got.ToolCalls))
+	}
+	tc := got.ToolCalls[0]
+	if tc.ExtraContent == nil || tc.ExtraContent.Google == nil {
+		t.Fatalf("extra_content.google missing, got %s", raw)
+	}
+	if tc.ExtraContent.Google.ThoughtSignature != "SIG123" {
+		t.Errorf("extra_content.google.thought_signature = %q, want %q",
+			tc.ExtraContent.Google.ThoughtSignature, "SIG123")
+	}
+	// Keep the legacy location too: harmless for other providers.
+	if tc.Function.ThoughtSignature != "SIG123" {
+		t.Errorf("function.thought_signature = %q, want %q",
+			tc.Function.ThoughtSignature, "SIG123")
+	}
+}
+
+func TestSerializeMessages_ToolCallSignatureFromExtraContentIsPreserved(t *testing.T) {
+	// Round-trip: ParseResponse puts the signature in ExtraContent only.
+	messages := []Message{{
+		Role: "assistant",
+		ToolCalls: []ToolCall{{
+			ID:   "call_2",
+			Type: "function",
+			Function: &FunctionCall{
+				Name:      "save_note",
+				Arguments: `{}`,
+			},
+			ExtraContent: &ExtraContent{
+				Google: &GoogleExtra{ThoughtSignature: "SIG_ROUNDTRIP"},
+			},
+		}},
+	}}
+
+	serialized := SerializeMessages(messages)
+	raw, err := json.Marshal(serialized[0])
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(raw), `"extra_content":{"google":{"thought_signature":"SIG_ROUNDTRIP"}}`) {
+		t.Fatalf("signature not replayed in extra_content: %s", raw)
+	}
+}
+
+func TestSerializeMessages_NoSignatureOmitsExtraContent(t *testing.T) {
+	// Providers that do not use thought signatures must not get the field.
+	messages := []Message{{
+		Role: "assistant",
+		ToolCalls: []ToolCall{{
+			ID:       "call_3",
+			Type:     "function",
+			Function: &FunctionCall{Name: "save_note", Arguments: `{}`},
+		}},
+	}}
+
+	serialized := SerializeMessages(messages)
+	raw, err := json.Marshal(serialized[0])
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if strings.Contains(string(raw), "extra_content") {
+		t.Fatalf("extra_content should be omitted without a signature: %s", raw)
+	}
+}
+
+func TestParseResponse_ExtractsThoughtSignatureIntoExtraContent(t *testing.T) {
+	body := `{"choices":[{"message":{"role":"assistant","tool_calls":[{
+		"id":"call_9","type":"function",
+		"function":{"name":"save_note","arguments":"{\"text\":\"hola\"}"},
+		"extra_content":{"google":{"thought_signature":"SIG_PARSE"}}
+	}]},"finish_reason":"tool_calls"}]}`
+
+	resp, err := ParseResponse(strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("ParseResponse: %v", err)
+	}
+	if len(resp.ToolCalls) != 1 {
+		t.Fatalf("len(ToolCalls) = %d, want 1", len(resp.ToolCalls))
+	}
+	tc := resp.ToolCalls[0]
+	if tc.ExtraContent == nil || tc.ExtraContent.Google == nil {
+		t.Fatalf("ExtraContent.Google missing: %#v", tc)
+	}
+	if tc.ExtraContent.Google.ThoughtSignature != "SIG_PARSE" {
+		t.Errorf("thought_signature = %q, want %q",
+			tc.ExtraContent.Google.ThoughtSignature, "SIG_PARSE")
 	}
 }
